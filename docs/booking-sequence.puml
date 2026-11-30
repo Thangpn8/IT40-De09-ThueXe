@@ -1,0 +1,18 @@
+@startuml
+actor "Nhân viên" as Staff
+boundary "Giao diện" as UI
+control "Máy chủ" as API
+database SQLite as DB
+Staff -> UI : Chọn xe, khách, ngày và cọc
+UI -> API : POST /api/rentals
+API -> DB : BEGIN IMMEDIATE; kiểm tra phiên và quyền
+API -> DB : Đọc xe, khách và lịch đang hiệu lực
+alt Hợp lệ và không trùng
+  API -> DB : INSERT phiếu (đơn giá chốt); COMMIT
+  API --> UI : 201 và mã phiếu
+  UI --> Staff : Hiển thị chi tiết phiếu
+else Dữ liệu sai hoặc xung đột
+  API -> DB : ROLLBACK
+  API --> UI : 400 / 409 và thông báo
+end
+@enduml

@@ -1,0 +1,28 @@
+@startuml
+left to right direction
+actor "Người xem" as Viewer
+actor "Nhân viên" as Staff
+actor "Quản trị" as Admin
+Viewer <|-- Staff
+Staff <|-- Admin
+rectangle VeloGo {
+usecase "Đăng nhập" as Login
+usecase "Xem, tra cứu và in phiếu" as Search
+usecase "Quản lý khách" as Customer
+usecase "Tạo phiếu thuê" as Book
+usecase "Kiểm tra lịch" as Check
+usecase "Giao xe" as Handover
+usecase "Nhận trả và quyết toán" as Return
+usecase "Hủy phiếu đặt" as Cancel
+usecase "Quản lý xe" as Vehicle
+}
+Viewer --> Login
+Viewer --> Search
+Staff --> Customer
+Staff --> Book
+Staff --> Handover
+Staff --> Return
+Staff --> Cancel
+Book ..> Check : <<include>>
+Admin --> Vehicle
+@enduml

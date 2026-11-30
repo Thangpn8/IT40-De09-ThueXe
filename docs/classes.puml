@@ -1,0 +1,42 @@
+@startuml
+class User {
+ id : Integer
+ username : String
+ role : String
+}
+class Session {
+ token : String
+ csrf : String
+ expiry : Integer
+}
+class Vehicle {
+ id : Integer
+ code : String
+ name : String
+ kind : String
+ rate : Integer
+ state : String
+}
+class Customer {
+ id : Integer
+ code : String
+ name : String
+ kind : String
+}
+class Rental {
+ id : Integer
+ start : Date
+ end : Date
+ handed : Date
+ returned : Date
+ rate : Integer
+ deposit : Integer
+ status : String
+ late : Integer
+ extra : Integer
+}
+User "1" -- "0..*" Session
+User "1" -- "0..*" Rental : tạo
+Vehicle "1" -- "0..*" Rental
+Customer "1" -- "0..*" Rental
+@enduml
