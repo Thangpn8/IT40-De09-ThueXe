@@ -1,0 +1,114 @@
+@startuml
+title VeloGo - Giao xe; Nhận trả và quyết toán; Xem, tra cứu và in phiếu
+skinparam sequenceMessageAlign center
+
+actor "Nhân viên / Admin" as ST
+actor "Khách hàng / Viewer" as US
+participant "Giao diện (ui.js)" as UI
+participant "Máy chủ (app.py)" as S
+database "SQLite" as DB
+
+== 1. Giao xe (Handover) ==
+ST -> UI : Chọn phiếu "Đã đặt" -> Bấm "Giao xe"
+UI --> ST : Mở modal (tiền cọc thực thu, odo_out, tình trạng & phụ kiện)
+ST -> UI : Nhập thông tin và xác nhận giao xe
+UI -> S : POST /api/rentals/{id}/handover + X-CSRF
+S -> DB : Kiểm tra phiên (active=1) và vai trò
+alt Không phải admin hoặc staff (hoặc sai CSRF)
+  S --> UI : 403
+else Dữ liệu sai (deposit < 0, odo_out < 0, ghi chú > 500 ký tự)
+  S --> UI : 400
+else Hợp lệ
+  S -> DB : BEGIN IMMEDIATE
+  S -> DB : Tìm phiếu theo id và kiểm tra trạng thái xe
+  alt Phiếu không tồn tại
+    S -> DB : ROLLBACK
+    S --> UI : 404
+  else Phiếu không ở trạng thái booked, hoặc xe không ready / đang bận phiếu active khác
+    S -> DB : ROLLBACK
+    S --> UI : 409
+  else Hợp lệ
+    S -> DB : UPDATE rentals SET status='active', handover_at, handover_uid, deposit, odo_out, handover_note
+    S -> DB : INSERT audit_log (rental_handover)
+    S -> DB : COMMIT
+    S --> UI : 200 {phiếu đã cập nhật}
+    UI -> S : GET /api/data
+    S --> UI : Dữ liệu mới nhất
+    UI --> ST : Thông báo "Đã giao xe thành công" + Mở chi tiết để in phiếu giao
+  end
+end
+
+== 2. Nhận trả và quyết toán (Return & Settlement) ==
+ST -> UI : Chọn phiếu "Đang thuê" -> Bấm "Nhận trả xe"
+UI --> ST : Mở modal (actual_end, odo_in, damage_fee, return_note, set_maintenance)
+ST -> UI : Nhập ngày trả thực tế, tình trạng xe, phụ phí
+UI -> UI : Tạm tính phí trả trễ, tổng quyết toán, thu thêm / hoàn cọc
+ST -> UI : Xác nhận nhận trả và quyết toán
+UI -> S : POST /api/rentals/{id}/return + X-CSRF
+S -> DB : Kiểm tra phiên và vai trò (admin hoặc staff)
+alt Không đủ quyền hoặc sai CSRF
+  S --> UI : 403
+else Sai dữ liệu (actual_end < start, odo_in < odo_out, damage_fee > 0 thiếu return_note)
+  S --> UI : 400
+else Hợp lệ
+  S -> DB : BEGIN IMMEDIATE
+  S -> DB : Tìm phiếu theo id
+  alt Phiếu không tồn tại
+    S -> DB : ROLLBACK
+    S --> UI : 404
+  else Phiếu không ở trạng thái active (đã trả, đã hủy hoặc chưa giao)
+    S -> DB : ROLLBACK
+    S --> UI : 409
+  else Đang thuê hợp lệ
+    S -> S : Tự tính late_days, late_fee, total_amount, net_due = total_amount - deposit
+    S -> DB : UPDATE rentals SET status='returned', returned_at, return_uid, thông số quyết toán
+    opt set_maintenance = true
+      S -> DB : UPDATE vehicles SET state='maintenance'
+      S -> DB : Kiểm tra phiếu booked tương lai để tạo warning (nếu có)
+    end
+    S -> DB : INSERT audit_log (rental_return)
+    S -> DB : COMMIT
+    S --> UI : 200 {phiếu đã quyết toán, warning?}
+    UI -> S : GET /api/data
+    S --> UI : Dữ liệu mới nhất
+    UI --> ST : Thông báo quyết toán + Mở chi tiết để in phiếu quyết toán
+  end
+end
+
+== 3. Xem và tra cứu danh sách phiếu thuê ==
+US -> UI : Mở tab "Phiếu thuê"
+UI -> S : GET /api/data
+S -> DB : Kiểm tra phiên và lọc dữ liệu theo vai trò
+alt role = customer
+  S -> DB : SELECT rentals WHERE cid = u.cid (bỏ operator, handover_by, return_by)
+else admin, staff, viewer
+  S -> DB : SELECT toàn bộ rentals (kèm operator, handover_by, return_by)
+end
+S --> UI : 200 {rentals đã lọc}
+US -> UI : Nhập từ khóa, chọn bộ lọc trạng thái (gồm Quá hạn trả), khoảng ngày
+UI -> UI : Lọc tức thì, gắn nhãn "Quá hạn N ngày" nếu active và today > end
+UI --> US : Hiển thị bảng kết quả + số lượng (hoặc trạng thái rỗng)
+
+== 4. Xem chi tiết phiếu (chặn truy cập chéo) ==
+US -> UI : Bấm "Xem" một phiếu thuê
+UI -> S : GET /api/rentals/{id}
+S -> DB : Kiểm tra phiên và tìm phiếu theo id
+alt Chưa đăng nhập / hết phiên
+  S --> UI : 401
+else Không tìm thấy phiếu
+  S --> UI : 404
+else role = customer và rental.cid != u.cid
+  S --> UI : 403 "Không có quyền truy cập phiếu này"
+else Hợp lệ
+  S --> UI : 200 {chi tiết phiếu (ẩn thông tin nhân viên nếu là customer)}
+  UI --> US : Mở modal chi tiết 4 khối + nút hành động theo vai trò & trạng thái
+end
+
+== 5. In phiếu theo trạng thái (đa thiết bị) ==
+US -> UI : Bấm "In phiếu" (từ danh sách hoặc modal chi tiết)
+UI -> S : GET /api/rentals/{id}
+S --> UI : 200 {chi tiết phiếu mới nhất}
+UI -> UI : Chọn tiêu đề & bố cục mẫu in theo status\n(booked / active / returned / cancelled)\nẨn nhân viên nếu là customer, gắn giờ in UTC+7
+UI -> UI : Dựng #print-area và áp dụng CSS @media print (A4/A5)
+UI --> US : Gọi window.print() -> In giấy hoặc xuất PDF (máy tính / điện thoại)
+@enduml
