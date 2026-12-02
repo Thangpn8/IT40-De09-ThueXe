@@ -1,0 +1,148 @@
+@startuml
+title VeloGo - Đăng nhập và Quản lý người dùng
+skinparam sequenceMessageAlign center
+
+actor "Người dùng" as U
+participant "Giao diện (ui.js)" as UI
+participant "Máy chủ (app.py)" as S
+database "SQLite" as DB
+
+== 1. Đăng nhập (có giới hạn số lần sai) ==
+U -> UI : Nhập tên đăng nhập, mật khẩu
+UI -> S : POST /api/login
+S -> DB : Đọc login_attempts (u:<tên>, ip:<địa chỉ>)
+alt Đang bị khóa tạm, hoặc IP vượt giới hạn
+  S --> UI : 429 "Sai quá nhiều lần, thử lại sau N phút" + Retry-After
+else Chưa bị khóa
+  S -> DB : Tìm users theo username
+  S -> S : Tính băm (salt giả nếu không có user)
+  alt Không có user hoặc sai mật khẩu
+    S -> DB : Tăng bộ đếm, audit_log (login_fail)
+    opt Bộ đếm đạt 5 lần
+      S -> DB : locked_until = now + 5 phút, audit_log (login_locked)
+    end
+    S --> UI : 401 "Sai tài khoản hoặc mật khẩu"
+  else Đúng mật khẩu nhưng active = 0
+    S -> DB : audit_log (login_fail, tài khoản khóa)
+    S --> UI : 403 "Tài khoản đã bị khóa, liên hệ quản trị viên"
+  else Hợp lệ
+    S -> DB : Xóa bộ đếm, tạo sessions (8 giờ, csrf)
+    S -> DB : audit_log (login_ok)
+    S --> UI : 200 {username, role, cid, csrf, expires_at} + cookie
+    UI -> S : GET /api/data
+    S -> DB : Lọc dữ liệu theo vai trò
+    S --> UI : Dữ liệu đã lọc
+    alt role = customer
+      UI --> U : Menu: Phiếu thuê, Khách hàng (chỉ dữ liệu của mình)
+    else role khác
+      UI --> U : Menu theo vai trò, mở Tổng quan
+    end
+  end
+end
+
+== 2. Khách tự đăng ký ==
+U -> UI : Đăng ký (tên đăng nhập, mật khẩu, tên hiển thị, loại khách)
+UI -> S : POST /api/register
+S -> DB : Kiểm tra giới hạn reg:<địa chỉ>
+alt Vượt 5 lượt mỗi giờ
+  S --> UI : 429
+else Dữ liệu sai định dạng
+  S --> UI : 400
+else Hợp lệ
+  S -> DB : BEGIN
+  S -> DB : INSERT customers (mã KH tiếp theo)
+  S -> DB : INSERT users (role = customer, cid = hồ sơ mới)
+  alt Trùng tên đăng nhập
+    S -> DB : ROLLBACK
+    S --> UI : 409
+  else Thành công
+    S -> DB : COMMIT, audit_log (register)
+    S --> UI : 201
+    UI --> U : Về màn hình đăng nhập "Đăng ký thành công"
+  end
+end
+
+== 3. Khách tạo phiếu thuê ==
+U -> UI : + Tạo phiếu (xe, ngày nhận, ngày trả)
+UI -> S : POST /api/rentals
+S -> DB : Kiểm tra phiên, vai trò
+S -> S : Bỏ cid từ client, dùng cid của tài khoản, deposit = 0
+alt Đã có 3 phiếu "Đã đặt"
+  S --> UI : 409
+else Còn trong giới hạn
+  S -> DB : Kiểm tra xe ready, không trùng lịch, ngày hợp lệ
+  alt Vi phạm quy tắc đặt
+    S --> UI : 400 hoặc 409
+  else Hợp lệ
+    S -> DB : INSERT rentals (booked)
+    S --> UI : 201 {id}
+  end
+end
+note right of S : Giao xe, nhận trả, hủy phiếu chỉ admin hoặc staff
+
+== 4. Admin quản lý người dùng ==
+actor "Admin" as A
+A -> UI : Thêm người dùng / Đổi vai trò / Khóa
+UI -> S : POST /api/users...
+S -> DB : Kiểm tra phiên và role = admin
+alt Không phải admin
+  S --> UI : 403
+else Là admin
+  alt Tạo người dùng
+    S -> DB : INSERT users (customer cần cid, mỗi khách một tài khoản)
+    S -> DB : audit_log (user_create)
+    S --> UI : 201 hoặc 409
+  else Đổi vai trò
+    alt Đích là customer hoặc viewer, tự hạ quyền, hoặc hạ admin cuối cùng
+      S --> UI : 409
+    else Staff <-> Admin hợp lệ
+      S -> DB : UPDATE users SET role, xóa sessions của user
+      S -> DB : audit_log (user_update)
+      S --> UI : 200
+    end
+  else Khóa tài khoản
+    alt Tự khóa mình, hoặc khóa admin cuối cùng
+      S --> UI : 409
+    else Hợp lệ
+      S -> DB : active = 0, xóa sessions của user
+      S -> DB : audit_log (user_lock)
+      S --> UI : 200
+    end
+  end
+end
+
+== 5. Nhân viên thêm xe ==
+U -> UI : + Thêm xe (staff hoặc admin)
+UI -> S : POST /api/vehicles
+alt Vai trò là viewer hoặc customer
+  S --> UI : 403
+else admin hoặc staff
+  S -> DB : INSERT vehicles
+  S --> UI : 201
+end
+
+== 6. Tự đổi mật khẩu, đăng xuất mọi thiết bị, hết phiên ==
+U -> UI : Nhập mật khẩu cũ, mới, nhập lại
+UI -> S : POST /api/me/password {old, new}
+alt Mật khẩu cũ sai
+  S --> UI : 401
+else Mật khẩu mới không hợp lệ
+  S --> UI : 400
+else Hợp lệ
+  S -> DB : UPDATE users (salt, digest mới)
+  S -> DB : DELETE sessions của user, trừ phiên hiện tại
+  S -> DB : audit_log (password_change)
+  S --> UI : 200
+end
+
+U -> UI : Bấm Đăng xuất mọi thiết bị
+UI -> S : POST /api/logout-all
+S -> DB : DELETE sessions WHERE uid = user, audit_log (logout_all)
+S --> UI : 200
+UI --> U : Màn hình đăng nhập
+
+U -> UI : Thao tác khi phiên đã hết hạn
+UI -> S : Bất kỳ API
+S --> UI : 401
+UI --> U : Màn hình đăng nhập + "Phiên đã hết hạn hoặc bị đăng xuất"
+@enduml
